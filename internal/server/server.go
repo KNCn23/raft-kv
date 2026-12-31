@@ -51,9 +51,13 @@ const (
 	requestTimeout = 3 * time.Second
 
 	maxBatch       = 256     // events handled before one sync of the log
-	maxPeerBatch   = 4 << 20 // bytes after which a request to a peer is sent
+	maxPeerBatch   = 1 << 20 // bytes after which a request to a peer is sent
 	maxPeerRequest = 16 << 20
-	raftType       = "application/x-raft-messages"
+
+	// A request to a peer fails after a second, plus the time that its size
+	// takes at this many bytes per second.
+	slowestLink = 128 << 10
+	raftType    = "application/x-raft-messages"
 )
 
 // Status is what GET /status returns.
@@ -82,7 +86,25 @@ type Server struct {
 	replica *replica.Replica
 	waiting map[uint64]chan replica.Reply
 	tag     uint64
-	peers   map[uint64]chan raft.Message
+	peers   map[uint64]*peer
+}
+
+// peer has two connections. Heartbeats and votes do not have to wait behind
+// large values, which would look as if the leader had died.
+type peer struct {
+	control chan outgoing
+	entries chan outgoing
+}
+
+type outgoing struct {
+	raft.Message
+	since time.Time // when it was queued
+}
+
+// repeats reports whether two messages carry the same entries.
+func (m outgoing) repeats(other outgoing) bool {
+	return len(m.Entries) > 0 && len(m.Entries) == len(other.Entries) &&
+		m.Term == other.Term && m.Index == other.Index
 }
 
 // Run serves until ctx is cancelled or the log cannot be written any more.
@@ -109,15 +131,19 @@ func Run(ctx context.Context, cfg Config) error {
 		events:  make(chan func(), maxBatch),
 		done:    make(chan struct{}),
 		waiting: map[uint64]chan replica.Reply{},
-		peers:   map[uint64]chan raft.Message{},
+		peers:   map[uint64]*peer{},
 	}
 	var ids []uint64
 	for i := range cfg.Nodes {
 		id := uint64(i + 1)
 		ids = append(ids, id)
 		if id != cfg.ID {
-			s.peers[id] = make(chan raft.Message, 1024)
-			go s.sendTo(ctx, id, s.peers[id])
+			// Raft repeats entries that are not answered soon. While a slow
+			// transfer is running, there is no room for more than one repetition.
+			p := &peer{make(chan outgoing, 1024), make(chan outgoing, 1)}
+			s.peers[id] = p
+			go s.sendTo(ctx, id, p.control, true)
+			go s.sendTo(ctx, id, p.entries, false)
 		}
 	}
 	s.replica = replica.New(raft.Config{
@@ -126,6 +152,9 @@ func Run(ctx context.Context, cfg Config) error {
 		MaxEntries: 512, MaxBytes: 1 << 20,
 		Rand: rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64())),
 	}, file, state, entries)
+	if file.Dropped > 0 {
+		cfg.Logger.Printf("dropped %d damaged bytes at the end of the log, left by a write that did not finish", file.Dropped)
+	}
 	cfg.Logger.Printf("listening on %s, term %d, %d log entries", listener.Addr(), state.Term, len(entries))
 
 	web := &http.Server{Handler: s, ReadHeaderTimeout: 5 * time.Second, ErrorLog: cfg.Logger}
@@ -167,8 +196,12 @@ func (s *Server) loop(ctx context.Context, failed <-chan error) error {
 			return err
 		}
 		for _, m := range messages {
+			queue := s.peers[m.To].control
+			if len(m.Entries) > 0 {
+				queue = s.peers[m.To].entries
+			}
 			select {
-			case s.peers[m.To] <- m:
+			case queue <- outgoing{m, time.Now()}:
 			default: // the peer is slow or down; Raft copes with lost messages
 			}
 		}
@@ -198,9 +231,8 @@ func (s *Server) do(ctx context.Context, f func()) bool {
 	return false
 }
 
-func (s *Server) sendTo(ctx context.Context, id uint64, queue <-chan raft.Message) {
+func (s *Server) sendTo(ctx context.Context, id uint64, queue <-chan outgoing, report bool) {
 	client := &http.Client{
-		Timeout: time.Second,
 		Transport: &http.Transport{
 			DialContext:     (&net.Dialer{Timeout: 300 * time.Millisecond}).DialContext,
 			IdleConnTimeout: time.Minute,
@@ -209,23 +241,38 @@ func (s *Server) sendTo(ctx context.Context, id uint64, queue <-chan raft.Messag
 	defer client.CloseIdleConnections()
 	url := "http://" + s.cfg.Nodes[id-1] + "/raft"
 	reachable := true
+	var last outgoing // delivered successfully
+	var delivered time.Time
 	for {
 		var b []byte
+		var sent outgoing
 		select {
 		case <-ctx.Done():
 			return
-		case m := <-queue:
-			b = raft.AppendMessage(nil, m)
+		case sent = <-queue:
+			if sent.repeats(last) && sent.since.Before(delivered) {
+				continue // Raft got impatient during a slow transfer
+			}
+			b = raft.AppendMessage(nil, sent.Message)
 		}
 		for more := true; more && len(b) < maxPeerBatch; {
 			select {
-			case m := <-queue:
-				b = raft.AppendMessage(b, m)
+			case sent = <-queue:
+				b = raft.AppendMessage(b, sent.Message)
 			default:
 				more = false
 			}
 		}
-		resp, err := client.Post(url, raftType, bytes.NewReader(b))
+		timeout := time.Second + time.Duration(len(b))*time.Second/slowestLink
+		post, cancel := context.WithTimeout(ctx, timeout)
+		req, err := http.NewRequestWithContext(post, http.MethodPost, url, bytes.NewReader(b))
+		if err != nil {
+			cancel()
+			s.cfg.Logger.Print(err)
+			return
+		}
+		req.Header.Set("Content-Type", raftType)
+		resp, err := client.Do(req)
 		if err == nil {
 			io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
@@ -233,7 +280,11 @@ func (s *Server) sendTo(ctx context.Context, id uint64, queue <-chan raft.Messag
 				err = errors.New(resp.Status)
 			}
 		}
-		if (err == nil) != reachable && ctx.Err() == nil {
+		cancel()
+		if err == nil {
+			last, delivered = sent, time.Now()
+		}
+		if report && (err == nil) != reachable && ctx.Err() == nil {
 			reachable = err == nil
 			if reachable {
 				s.cfg.Logger.Printf("node %d is reachable again", id)

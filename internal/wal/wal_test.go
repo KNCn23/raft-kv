@@ -155,3 +155,20 @@ func TestNoSaveAfterAFailedOne(t *testing.T) {
 		t.Fatal("saved after a failed sync")
 	}
 }
+
+func TestOneProcessPerDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "not", "there", "yet")
+	first, _, _, err := OpenDir(dir, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := OpenDir(dir, 1); !errors.Is(err, ErrInUse) {
+		t.Fatalf("opened twice: %v", err)
+	}
+	first.Close()
+	again, _, _, err := OpenDir(dir, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again.Close()
+}

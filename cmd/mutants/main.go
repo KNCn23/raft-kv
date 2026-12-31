@@ -42,12 +42,16 @@ var mutants = []mutant{
 		"if n.log[n.commit].Term != n.state.Term {", "if false {"},
 	{"send before the log is synced", "internal/wal/wal.go",
 		"if l.err = l.f.Sync(); l.err != nil {", "if l.err != nil {"},
+	{"rely on records that were never synced", "internal/wal/wal.go",
+		"if err := f.Sync(); err != nil {", "if err := error(nil); err != nil {"},
+	{"never send an entry above the size limit", "internal/raft/raft.go",
+		"size > n.cfg.MaxBytes && end > p.next", "size > n.cfg.MaxBytes"},
 	{"accept a damaged record", "internal/wal/wal.go",
 		"return body, end, true, crc32.Checksum(body, table) == binary.BigEndian.Uint32(b[4:])", "return body, end, true, true"},
 	{"apply a repeated command again", "internal/kv/kv.go",
 		"if c.Seq == last.seq {", "if false {"},
 	{"confirm a write before it is committed", "internal/replica/replica.go",
-		"r.writes = append(r.writes, write{tag, index, term})", "_, _ = index, term; r.replies = append(r.replies, Reply{Tag: tag})"},
+		"r.writes = append(r.writes, w)\n\tr.byID[id] = w\n\tr.waiting++\n\tr.bytes += w.size", "r.replies = append(r.replies, Reply{Tag: w.tags[0]})"},
 }
 
 var firstFailure = regexp.MustCompile(`seed (\d+): (.*)`)

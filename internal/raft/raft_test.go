@@ -189,6 +189,43 @@ func TestReadNeedsMajorityAndOwnCommit(t *testing.T) {
 	}
 }
 
+func TestLeaderWithoutMajorityStepsDown(t *testing.T) {
+	n := newNode(1, 5, State{})
+	elect(t, n, 2, 3)
+	for i := range 40 { // two of four peers answer: enough
+		n.Tick()
+		if i%5 == 0 {
+			for _, peer := range []uint64{2, 3} {
+				n.Step(Message{Type: AppendResponse, From: peer, To: 1, Term: 1})
+			}
+		}
+	}
+	if n.Role() != Leader {
+		t.Fatal("stepped down with a majority")
+	}
+	for range 20 {
+		n.Tick()
+		n.Step(Message{Type: AppendResponse, From: 2, To: 1, Term: n.Term()})
+	}
+	if n.Role() == Leader || n.Leader() == 1 {
+		t.Fatal("still leads without a majority")
+	}
+}
+
+func TestVoteRestartsTheTimer(t *testing.T) {
+	n := newNode(1, 3, State{})
+	for range 9 {
+		n.Tick()
+	}
+	n.Step(Message{Type: VoteRequest, From: 2, To: 1, Term: 1})
+	for range 9 {
+		n.Tick()
+	}
+	if n.Term() != 1 {
+		t.Fatal("did not give the candidate time to win")
+	}
+}
+
 func TestMessageEncoding(t *testing.T) {
 	m := Message{
 		Type: AppendRequest, From: 1, To: 2, Term: 3, Index: 4, LogTerm: 5,

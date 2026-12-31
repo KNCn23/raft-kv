@@ -106,9 +106,12 @@ type Config struct {
 }
 
 type progress struct {
-	match uint64 // highest entry known to be stored on the peer
-	next  uint64 // next entry to send
-	seq   uint64 // latest read round the peer has answered
+	match  uint64 // highest entry known to be stored on the peer
+	next   uint64 // next entry to send
+	seq    uint64 // latest read round the peer has answered
+	heard  bool   // since the last check for a majority
+	busy   bool   // entries are on their way; the next ones wait for an answer
+	waited int    // ticks since they were sent
 }
 
 type pendingRead struct{ id, seq uint64 }
@@ -128,12 +131,13 @@ type Node struct {
 	savedIndex uint64 // log entries up to here were returned by Ready
 
 	elapsed, timeout int
+	sinceCheck       int // leader: ticks since the last check for a majority
 
 	votes     map[uint64]bool
 	progress  map[uint64]*progress
 	readSeq   uint64
 	reads     []pendingRead
-	broadcast bool // the next Ready sends an AppendRequest to every peer
+	heartbeat bool // the next Ready sends a heartbeat to every peer
 
 	messages  []Message
 	readsDone []uint64
@@ -185,13 +189,42 @@ func (n *Node) send(m Message) {
 // Tick tells the node that one unit of time has passed.
 func (n *Node) Tick() {
 	n.elapsed++
-	if n.role == Leader {
-		if n.elapsed >= n.cfg.HeartbeatTicks {
-			n.elapsed = 0
-			n.broadcast = true
+	if n.role != Leader {
+		if n.elapsed >= n.timeout {
+			n.campaign()
 		}
-	} else if n.elapsed >= n.timeout {
-		n.campaign()
+		return
+	}
+	if n.elapsed >= n.cfg.HeartbeatTicks {
+		n.elapsed = 0
+		n.heartbeat = true
+	}
+	for _, p := range n.progress {
+		p.waited++
+		if p.waited >= 2*n.cfg.HeartbeatTicks {
+			p.busy = false // no answer: send the entries again
+		}
+	}
+	if n.sinceCheck++; n.sinceCheck >= n.cfg.ElectionTicks {
+		n.sinceCheck = 0
+		n.checkMajority()
+	}
+}
+
+// checkMajority makes a leader step down that a majority has not answered for
+// a while. It could not commit anything, but its heartbeats might still arrive
+// and keep the others from electing a leader that can.
+func (n *Node) checkMajority() {
+	heard := 1
+	for _, p := range n.progress {
+		if p.heard {
+			heard++
+		}
+		p.heard = false
+	}
+	if heard < n.quorum() {
+		n.becomeFollower(n.state.Term)
+		n.leader = 0
 	}
 }
 
@@ -218,11 +251,13 @@ func (n *Node) countVotes() {
 func (n *Node) becomeLeader() {
 	n.role = Leader
 	n.leader = n.cfg.ID
-	n.elapsed = 0
+	n.elapsed, n.sinceCheck = 0, 0
 	n.readSeq = 0
 	n.progress = make(map[uint64]*progress)
 	for _, p := range n.cfg.Peers {
-		n.progress[p] = &progress{next: n.lastIndex() + 1}
+		if p != n.cfg.ID {
+			n.progress[p] = &progress{next: n.lastIndex() + 1}
+		}
 	}
 	n.append(nil)
 }
@@ -236,7 +271,7 @@ func (n *Node) becomeFollower(term uint64) {
 		n.leader = 0
 	}
 	n.role = Follower
-	n.votes, n.progress, n.reads, n.broadcast = nil, nil, nil, false
+	n.votes, n.progress, n.reads, n.heartbeat = nil, nil, nil, false
 }
 
 // Propose appends data to the log of the leader. The entry is committed once
@@ -251,7 +286,6 @@ func (n *Node) Propose(data []byte) (index, term uint64, err error) {
 
 func (n *Node) append(data []byte) {
 	n.log = append(n.log, Entry{Index: n.lastIndex() + 1, Term: n.state.Term, Data: data})
-	n.broadcast = true
 	n.advanceCommit()
 }
 
@@ -268,7 +302,7 @@ func (n *Node) Read(id uint64) error {
 	}
 	n.readSeq++
 	n.reads = append(n.reads, pendingRead{id, n.readSeq})
-	n.broadcast = true
+	n.heartbeat = true
 	n.confirmReads()
 	return nil
 }
@@ -284,10 +318,8 @@ func (n *Node) confirmReads() {
 // agreed returns the highest value that a majority has reached.
 func (n *Node) agreed(own uint64, of func(*progress) uint64) uint64 {
 	values := []uint64{own}
-	for _, p := range n.cfg.Peers {
-		if p != n.cfg.ID {
-			values = append(values, of(n.progress[p]))
-		}
+	for _, p := range n.progress {
+		values = append(values, of(p))
 	}
 	slices.Sort(values)
 	return values[len(values)-n.quorum()]
@@ -402,30 +434,37 @@ func (n *Node) handleAppendRequest(m Message) {
 
 func (n *Node) handleAppendResponse(m Message) {
 	p := n.progress[m.From]
+	p.heard = true
 	p.seq = max(p.seq, m.Seq)
 	n.confirmReads()
-	if m.Reject {
-		if m.Index <= p.match || m.Index >= p.next {
+	switch {
+	case m.Reject:
+		if m.Index <= p.match || m.Index != p.next-1 {
 			return // the answer to an older request, already dealt with
 		}
 		p.next = max(p.match+1, min(m.Hint, m.Index))
-		n.sendAppend(m.From)
-		return
-	}
-	if m.Index > n.lastIndex() {
-		return
-	}
-	p.match = max(p.match, m.Index)
-	p.next = max(p.next, p.match+1)
-	n.advanceCommit()
-	if p.next <= n.lastIndex() {
-		n.sendAppend(m.From)
+		p.busy = false
+	case m.Index > p.match && m.Index <= n.lastIndex():
+		p.match = m.Index
+		p.next = p.match + 1
+		p.busy = false
+		n.advanceCommit()
 	}
 }
 
-// sendAppend sends the entries from next on and assumes that they arrive. If
-// they do not, the next heartbeat is rejected and moves next back.
-func (n *Node) sendAppend(to uint64) {
+// sendHeartbeat sends a request without entries that the peer cannot reject.
+func (n *Node) sendHeartbeat(to uint64) {
+	match := n.progress[to].match
+	n.send(Message{
+		Type: AppendRequest, To: to,
+		Index: match, LogTerm: n.log[match].Term,
+		Commit: n.commit, Seq: n.readSeq,
+	})
+}
+
+// sendEntries sends the entries from next on. There is only one such request
+// per peer on its way at a time, so a slow peer is not buried in data.
+func (n *Node) sendEntries(to uint64) {
 	p := n.progress[to]
 	prev := p.next - 1
 	end, size := p.next, 0
@@ -442,7 +481,7 @@ func (n *Node) sendAppend(to uint64) {
 		Entries: slices.Clone(n.log[p.next:end]),
 		Commit:  n.commit, Seq: n.readSeq,
 	})
-	p.next = end
+	p.busy, p.waited = true, 0
 }
 
 // Ready is the work that the caller has to do, in the order of the fields.
@@ -461,13 +500,19 @@ type Ready struct {
 
 // Ready returns the outcome of all events since the last call.
 func (n *Node) Ready() Ready {
-	if n.broadcast {
-		n.broadcast = false
-		for _, p := range n.cfg.Peers {
-			if p != n.cfg.ID {
-				n.sendAppend(p)
+	if n.role == Leader {
+		for _, id := range n.cfg.Peers {
+			if id == n.cfg.ID {
+				continue
+			}
+			if n.heartbeat {
+				n.sendHeartbeat(id)
+			}
+			if p := n.progress[id]; !p.busy && p.next <= n.lastIndex() {
+				n.sendEntries(id)
 			}
 		}
+		n.heartbeat = false
 	}
 	r := Ready{
 		State:     n.state,

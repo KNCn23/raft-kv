@@ -44,9 +44,13 @@ const (
 var table = crc32.MakeTable(crc32.Castagnoli)
 
 type Log struct {
+	// Dropped is the size of the damaged last record that Open removed.
+	Dropped int64
+
 	f    File
 	size int64
 	err  error
+	lock io.Closer // set by OpenDir
 }
 
 func headerSum(header []byte, off int64) uint32 {
@@ -94,38 +98,73 @@ func torn(data []byte, off int64) bool {
 	return true
 }
 
-// OpenDir opens the log in dir and creates both if necessary.
-func OpenDir(dir string, id uint64) (*Log, raft.State, []raft.Entry, error) {
-	fail := func(err error) (*Log, raft.State, []raft.Entry, error) {
+// ErrInUse means that another process has the log open.
+var ErrInUse = errors.New("the directory is in use by another process")
+
+// OpenDir opens the log in dir and creates both if necessary. It keeps other
+// processes out until the log is closed.
+func OpenDir(dir string, id uint64) (_ *Log, _ raft.State, _ []raft.Entry, err error) {
+	var open []io.Closer
+	defer func() {
+		if err != nil {
+			for _, c := range open {
+				c.Close()
+			}
+		}
+	}()
+	created, err := makeDir(dir)
+	if err != nil {
 		return nil, raft.State{}, nil, err
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fail(err)
+	lock, err := lockFile(filepath.Join(dir, "lock"))
+	if err != nil {
+		return nil, raft.State{}, nil, fmt.Errorf("%s: %w", dir, err)
 	}
+	open = append(open, lock)
 	f, err := os.OpenFile(filepath.Join(dir, "raft.log"), os.O_RDWR|os.O_CREATE, 0o644)
 	if err != nil {
-		return fail(err)
+		return nil, raft.State{}, nil, err
 	}
+	open = append(open, f)
 	info, err := f.Stat()
 	if err != nil {
-		f.Close()
-		return fail(err)
+		return nil, raft.State{}, nil, err
 	}
 	l, state, entries, err := Open(f, info.Size(), id)
 	if err != nil {
-		f.Close()
-		return fail(fmt.Errorf("%s: %w", f.Name(), err))
+		return nil, raft.State{}, nil, fmt.Errorf("%s: %w", f.Name(), err)
 	}
-	// Make the file's directory entry durable. Windows has no equivalent.
+	l.lock = lock
+	// Make the directory entries durable too. Windows has no equivalent.
 	if runtime.GOOS != "windows" {
-		for _, d := range []string{dir, filepath.Dir(filepath.Clean(dir))} {
+		for _, d := range created {
 			if err := syncDir(d); err != nil {
-				f.Close()
-				return fail(err)
+				return nil, raft.State{}, nil, err
 			}
 		}
 	}
 	return l, state, entries, nil
+}
+
+// makeDir creates dir with all its parents. It returns the directories whose
+// contents may have changed: dir, its parent, and every one above that did not
+// exist yet or holds a new directory.
+func makeDir(dir string) ([]string, error) {
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	changed := []string{dir}
+	for d := dir; ; {
+		_, err := os.Stat(d)
+		parent := filepath.Dir(d)
+		if parent == d || err == nil && d != dir {
+			break
+		}
+		changed = append(changed, parent)
+		d = parent
+	}
+	return changed, os.MkdirAll(dir, 0o755)
 }
 
 func syncDir(dir string) error {
@@ -184,12 +223,15 @@ func Open(f File, size int64, id uint64) (*Log, raft.State, []raft.Entry, error)
 		l.size = end
 	}
 	if l.size < size {
+		l.Dropped = size - l.size
 		if err := f.Truncate(l.size); err != nil {
 			return fail(err)
 		}
-		if err := f.Sync(); err != nil {
-			return fail(err)
-		}
+	}
+	// A process that was killed can leave records that were written but never
+	// synced. They look saved, so they have to be before anyone relies on them.
+	if err := f.Sync(); err != nil {
+		return fail(err)
 	}
 	if l.size == 0 {
 		if err := l.write(first); err != nil {
@@ -224,4 +266,10 @@ func (l *Log) write(body []byte) error {
 	return nil
 }
 
-func (l *Log) Close() error { return l.f.Close() }
+func (l *Log) Close() error {
+	err := l.f.Close()
+	if l.lock != nil {
+		err = errors.Join(err, l.lock.Close())
+	}
+	return err
+}

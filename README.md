@@ -51,9 +51,12 @@ client ──HTTP──▶ server ──▶ replica ──▶ raft      election
   has no clock, network, disk or goroutines, so the same events always give the same result.
 - **replica** saves first, then applies, then sends. The server and the simulation drive this
   same code.
-- **wal** is an append-only file with one checksummed, synced record per save. A last record that
-  was cut short by a power failure is dropped. Damage anywhere else stops the node, because
-  forgetting entries it has acknowledged could lose confirmed writes.
+- **wal** is an append-only file with one checksummed, synced record per save. A damaged last
+  record is taken for a write that a power failure cut short, and dropped. Damage with intact
+  records after it stops the node, because forgetting entries it has acknowledged could lose
+  confirmed writes.
+- **Heartbeats** have a connection of their own, so a large value on a slow link does not make the
+  leader look dead. A leader that does not hear from a majority steps down.
 - **Reads** are linearizable without writing to the log: the leader first confirms with a majority
   that it still leads (the paper's section 8).
 - **Retries** are safe. Clients number their writes, and a repeated write gets its first answer
@@ -64,7 +67,8 @@ client ──HTTP──▶ server ──▶ replica ──▶ raft      election
 `internal/sim` runs a cluster of 3 or 5 nodes with its network, disks and clients in one goroutine
 on a virtual clock. All chance comes from one seed. Messages are lost, repeated, delayed and
 reordered; links are cut, also in one direction only; nodes crash alone or together, also in the
-middle of a disk write, which can leave any part of the unsynced data behind.
+middle of a disk write. A crash either kills just the process or cuts the power, which can leave
+any part of the unsynced data behind.
 
 After every step of every node it checks the properties from the paper: one leader per term, one
 vote per node and term, matching logs, every leader has all entries committed before its term, and
@@ -78,20 +82,21 @@ go run ./cmd/raftsim -seed 1 -count 100000 # more clusters
 go run ./cmd/raftsim -seed 7 -v            # replay one, with every message
 ```
 
-**Do these tests notice bugs?** `go run ./cmd/mutants` plants 14 classic mistakes, one at a time,
+**Do these tests notice bugs?** `go run ./cmd/mutants` plants 16 classic mistakes, one at a time,
 and expects the simulation to fail for each:
 
 ```
-caught  do not save the vote                             seed 24: one vote per term: node 2 voted for 2 and 3 in term 8
-caught  commit entries of earlier terms by counting      seed 636: leader completeness: node 3 leads term 14 without entry 19, committed in term 13
-caught  read without asking a majority                   seed 19: linearizability: no order of the 25 operations on key "c" explains their results
+caught  do not save the vote                             seed 17: one vote per term: node 3 voted for 3 and 4 in term 37
+caught  commit entries of earlier terms by counting      seed 2297: leader completeness: node 3 leads term 35 without entry 16, committed in term 33
+caught  read without asking a majority                   seed 882: linearizability: no order of the 53 operations on key "c" explains their results
 ...
-all 14 mistakes were noticed, and the correct code passes
+all 16 mistakes were noticed, and the correct code passes
 ```
 
 The simulation cannot find everything. Its nodes share one goroutine, so it says nothing about the
-concurrency of the server. For that, `cmd/raftkv` has tests that kill real processes and check the
-answers for linearizability, and CI runs all tests with the race detector.
+concurrency of the server. For that, `cmd/raftkv` has tests that kill real processes, slow down or
+cut the links between them and check the answers for linearizability, and CI runs the tests with
+the race detector.
 
 ## What is missing
 
@@ -99,7 +104,10 @@ answers for linearizability, and CI runs all tests with the race detector.
 - **Membership changes.** The list of nodes is fixed when the cluster starts.
 - **Session expiry.** One small record per client ID stays in memory, and every `raftkv put` is a
   new client.
-- **Pre-vote.** A node that returns from a partition can force an unnecessary election.
+- **Pre-vote.** A node that returns from a partition forces an unnecessary election, and one that
+  can send but not receive does so again and again. Writes pause each time.
+- **Failing disks.** A node stops when a sync fails, but after a restart it trusts what it can read
+  back.
 - **Security.** There is no authentication or encryption. Use it on a trusted network only.
 - **Benchmarks.** Performance has not been measured, and every write waits for a disk sync on a
   majority of nodes.

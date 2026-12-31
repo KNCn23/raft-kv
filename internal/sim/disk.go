@@ -65,10 +65,15 @@ func (d *disk) sync() { d.durable = append([]byte(nil), d.current...) }
 
 func (d *disk) Close() error { return nil }
 
-// crash decides what is left of the data that was not synced: any part of it
-// can be missing, not only the end.
+// crash decides what is left of the data that was not synced. If only the
+// process died, the operating system still has all of it, but a later power cut
+// can take it away. After a power cut any part of it can be missing, not only
+// the end.
 func (d *disk) crash() {
 	d.failIn = 0
+	if d.rand.IntN(2) == 0 {
+		return
+	}
 	left := append([]byte(nil), d.durable...)
 	if extra := len(d.current) - len(left); extra > 0 {
 		size := len(left) + d.rand.IntN(extra+1)

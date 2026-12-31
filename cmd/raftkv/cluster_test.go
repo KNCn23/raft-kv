@@ -26,6 +26,7 @@ type testCluster struct {
 	binary string
 	dir    string
 	nodes  []string
+	views  [][]string // what each node believes the addresses to be
 	cmds   []*exec.Cmd
 	stdins []io.Closer
 }
@@ -48,6 +49,9 @@ func newCluster(t *testing.T, size int) *testCluster {
 		defer l.Close()
 		c.nodes = append(c.nodes, l.Addr().String())
 	}
+	for range size {
+		c.views = append(c.views, c.nodes)
+	}
 	t.Cleanup(func() {
 		for i := range c.cmds {
 			c.kill(i)
@@ -58,7 +62,7 @@ func newCluster(t *testing.T, size int) *testCluster {
 
 func (c *testCluster) start(i int) {
 	c.t.Helper()
-	cmd := exec.Command(c.binary, "node", "-child", "-id", fmt.Sprint(i+1), "-nodes", strings.Join(c.nodes, ","), "-dir", c.dir)
+	cmd := exec.Command(c.binary, "node", "-child", "-id", fmt.Sprint(i+1), "-nodes", strings.Join(c.views[i], ","), "-dir", c.dir)
 	cmd.Stderr = os.Stderr
 	stdin, err := cmd.StdinPipe()
 	if err != nil {

@@ -99,7 +99,7 @@ type world struct {
 
 	dropRate, dupRate, stuckRate float64
 	latency                      int64
-	maxEntries                   int
+	maxEntries, maxBytes         int
 
 	tag     uint64
 	clients []*client
@@ -161,6 +161,7 @@ func (w *world) run() {
 	w.stuckRate = w.rand.Float64() * 0.05
 	w.latency = w.between(2, 30)
 	w.maxEntries = 1 + w.rand.IntN(6)
+	w.maxBytes = 1 + w.rand.IntN(200) // some entries are larger than that
 	for i := range size {
 		w.servers = append(w.servers, &server{
 			id:     uint64(i + 1),
@@ -213,7 +214,7 @@ func (w *world) start(s *server) {
 	}
 	s.replica = replica.New(raft.Config{
 		ID: s.id, Peers: peers, ElectionTicks: 10, HeartbeatTicks: 3,
-		MaxEntries: w.maxEntries, MaxBytes: 1 << 20, Rand: w.rand,
+		MaxEntries: w.maxEntries, MaxBytes: w.maxBytes, Rand: w.rand,
 	}, log, state, entries)
 	s.seen = observed{}
 	s.flushing = false
@@ -407,8 +408,8 @@ func (w *world) heal() {
 	w.logf("no more faults")
 	w.healed = true
 	clear(w.cut)
-	// A few more operations have to succeed. Clients look for the leader
-	// blindly, so working off a long backlog would only measure their luck.
+	// A few more operations have to succeed. Working off a long backlog would
+	// only take time.
 	for _, c := range w.clients {
 		c.left = min(c.left, 3)
 	}
@@ -530,7 +531,11 @@ func (w *world) attempt(c *client, number int, key string, index int) {
 			w.next(c)
 			return
 		}
-		c.target = w.rand.IntN(len(w.servers))
+		if w.healed { // no more luck: every node gets its turn
+			c.target = (c.target + 1) % len(w.servers)
+		} else {
+			c.target = w.rand.IntN(len(w.servers))
+		}
 		w.attempt(c, number, key, index)
 	})
 }

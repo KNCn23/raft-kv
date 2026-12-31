@@ -55,6 +55,40 @@ func TestWriteIsAnsweredAfterCommit(t *testing.T) {
 	}
 }
 
+func TestRepeatedWriteSharesItsEntry(t *testing.T) {
+	r := leader(t)
+	put := kv.Command{Op: kv.Put, Client: 1, Seq: 1, Key: "k", Value: "v"}
+	r.Write(5, put)
+	r.Write(6, put)
+	flush(t, r)
+	r.Write(7, put)
+	flush(t, r)
+	if n := len(r.Raft().Log()); n != 2 {
+		t.Fatalf("%d entries", n)
+	}
+	r.Step(raft.Message{Type: raft.AppendResponse, From: 3, To: 1, Term: 1, Index: 2})
+	if replies := flush(t, r); len(replies) != 3 {
+		t.Fatalf("%+v", replies)
+	}
+}
+
+func TestPendingWritesAreLimited(t *testing.T) {
+	r := leader(t)
+	value := string(make([]byte, 1<<20))
+	for i := range uint64(100) {
+		r.Write(i, kv.Command{Op: kv.Put, Client: i + 1, Seq: 1, Key: "k", Value: value})
+	}
+	replies := flush(t, r)
+	if n := len(r.Raft().Log()) + len(replies); n != 101 || len(replies) < 36 || replies[0].Err != ErrBusy {
+		t.Fatalf("%d replies, %d entries", len(replies), len(r.Raft().Log()))
+	}
+	// Losing the leadership answers the rest and makes room again.
+	r.Step(raft.Message{Type: raft.VoteRequest, From: 2, To: 1, Term: 9})
+	if n := len(replies) + len(flush(t, r)); n != 100 || r.bytes != 0 || r.waiting != 0 || len(r.byID) != 0 {
+		t.Fatalf("%d replies, %d bytes, %d waiting", n, r.bytes, r.waiting)
+	}
+}
+
 // The new leader's entry takes the place of our write and is committed, all
 // before the next Flush. The write must not be confirmed. This is too rare for
 // the simulation to find.

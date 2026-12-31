@@ -34,15 +34,17 @@ const (
 type Client struct {
 	mu      sync.Mutex
 	nodes   []string
-	target  int // the node that answered last
+	target  int // the node to ask
+	silent  int // the node that has just not answered, or -1
 	id, seq uint64
 	http    *http.Client
 }
 
 func New(nodes []string) *Client {
 	return &Client{
-		nodes: nodes,
-		id:    rand.Uint64() | 1,
+		nodes:  nodes,
+		silent: -1,
+		id:     rand.Uint64() | 1,
 		http: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}},
@@ -123,12 +125,21 @@ func (c *Client) attempt(ctx context.Context, method, key, value string) (answer
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
+		c.silent = c.target
 		return "", false, false, err
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
+		c.silent = c.target
 		return "", false, false, err
+	}
+	// A node that is cut off together with an old leader keeps sending us
+	// there. Ignore that once, so that every node gets its turn.
+	silent := c.silent
+	c.silent = -1
+	if resp.StatusCode == http.StatusGatewayTimeout {
+		c.silent = c.target
 	}
 	if result := resp.Header.Get(server.HeaderExisted); result != "" {
 		if result != "true" {
@@ -139,7 +150,7 @@ func (c *Client) attempt(ctx context.Context, method, key, value string) (answer
 	err = fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(body)))
 	if resp.StatusCode == http.StatusTemporaryRedirect {
 		err = errors.New("no leader")
-		if i := slices.Index(c.nodes, resp.Header.Get(server.HeaderLeader)); i >= 0 {
+		if i := slices.Index(c.nodes, resp.Header.Get(server.HeaderLeader)); i >= 0 && i != silent {
 			next = i
 		}
 	}
