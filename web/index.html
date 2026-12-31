@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>raft-kv: crash the leader</title>
+  <meta name="description" content="A replicated key-value store written from scratch in Go, running in your browser. Crash nodes, split the network and watch Raft keep every confirmed write. EN/TR.">
+  <link rel="canonical" href="https://kncn23.github.io/raft-kv/">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="raft-kv: crash the leader">
+  <meta property="og:description" content="Five nodes, one log. Crash them, split the network, and watch Raft keep every confirmed write.">
+  <meta property="og:url" content="https://kncn23.github.io/raft-kv/">
+  <meta property="og:image" content="https://kncn23.github.io/raft-kv/preview.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Five nodes in a ring exchanging messages, and their five logs drawn as timbers that ropes tie together where a majority agrees.">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Big+Shoulders+Stencil:wght@700;800&family=Schibsted+Grotesk:wght@400;500;600;700&display=swap">
+  <link rel="stylesheet" href="style.css">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='3' fill='%23b9d6d3'/><rect x='1' y='3' width='14' height='4' rx='2' fill='%23c98a3c'/><rect x='1' y='9' width='14' height='4' rx='2' fill='%23c98a3c'/><path d='M5 2v12M11 2v12' stroke='%23fffaf0' stroke-width='1.6'/></svg>">
+</head>
+<body>
+  <header>
+    <div>
+      <h1 data-t="title"></h1>
+      <p data-t="intro"></p>
+    </div>
+    <nav>
+      <button id="lang" type="button"></button>
+      <a href="https://github.com/KNCn23/raft-kv" data-t="source"></a>
+    </nav>
+  </header>
+
+  <main id="main" hidden>
+    <div class="controls">
+      <div class="actions" role="group" data-t-label="actions">
+        <button type="button" id="crash-leader" class="danger" data-t="crashLeader"></button>
+        <button type="button" id="cut-leader" data-t="cutLeader"></button>
+        <button type="button" id="repair" data-t="repair"></button>
+      </div>
+      <div class="speed" role="group" data-t-label="speed" id="speed">
+        <button type="button" data-rate="0" data-t="pause"></button>
+        <button type="button" data-rate="0.35" data-t="slow"></button>
+        <button type="button" data-rate="1" data-t="normal"></button>
+        <button type="button" data-rate="3" data-t="fast"></button>
+      </div>
+    </div>
+
+    <div class="stage">
+      <section class="network" aria-labelledby="network-title">
+        <h2 id="network-title" data-t="network"></h2>
+        <svg id="map" viewBox="0 0 440 410" aria-hidden="true">
+          <g id="links"></g><g id="messages"></g><g id="nodes"></g>
+        </svg>
+        <ul class="legend">
+          <li><i class="dot heartbeat"></i><span data-t="legendHeartbeat"></span></li>
+          <li><i class="dot entries"></i><span data-t="legendEntries"></span></li>
+          <li><i class="dot vote"></i><span data-t="legendVote"></span></li>
+        </ul>
+      </section>
+
+      <section class="logs" aria-labelledby="logs-title">
+        <h2 id="logs-title" data-t="logs"></h2>
+        <p data-t="logsIntro"></p>
+        <div id="raft"></div>
+      </section>
+    </div>
+
+    <div class="below">
+      <section aria-labelledby="client-title">
+        <h2 id="client-title" data-t="client"></h2>
+        <form id="form">
+          <label><span data-t="key"></span><input id="key" maxlength="24" autocomplete="off" autocapitalize="off" spellcheck="false" required></label>
+          <label><span data-t="value"></span><input id="value" maxlength="24" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+          <div class="buttons">
+            <button type="submit" class="primary" data-t="write"></button>
+            <button type="button" id="read" data-t="read"></button>
+            <button type="button" id="delete" data-t="delete"></button>
+          </div>
+        </form>
+        <p id="request" role="status"></p>
+        <p class="note" data-t="clientNote"></p>
+      </section>
+      <section aria-labelledby="feed-title">
+        <h2 id="feed-title" data-t="feed"></h2>
+        <ol id="feed" aria-live="polite"></ol>
+      </section>
+    </div>
+  </main>
+
+  <p id="loading" role="status" data-t="loading"></p>
+  <footer><p data-t="footer"></p></footer>
+  <noscript><p>This page runs a cluster in your browser and needs JavaScript.</p></noscript>
+  <script src="wasm_exec.js"></script>
+  <script src="app.js" type="module"></script>
+</body>
+</html>

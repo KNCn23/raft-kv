@@ -1,5 +1,8 @@
 # raft-kv
 
+**[Try it in your browser](https://kncn23.github.io/raft-kv/)**: crash the leader, split the network, and watch the nodes agree
+again.
+
 A replicated key-value store that keeps working when nodes crash. The
 [Raft](https://raft.github.io/raft.pdf) consensus algorithm is written from scratch in Go, with
 the standard library as the only dependency, and tested in a simulation that loses messages, cuts
@@ -97,6 +100,17 @@ The simulation cannot find everything. Its nodes share one goroutine, so it says
 concurrency of the server. For that, `cmd/raftkv` has tests that kill real processes, slow down or
 cut the links between them and check the answers for linearizability, and CI runs the tests with
 the race detector.
+
+## The demo page
+
+The [demo](https://kncn23.github.io/raft-kv/) runs the `raft`, `replica`, `wal` and `kv` packages of the server, compiled to WebAssembly.
+`internal/demo` gives them a slow clock and a network that can be watched. To run it locally:
+
+```
+GOOS=js GOARCH=wasm go build -trimpath -ldflags "-s -w" -o web/raft.wasm ./cmd/web
+cp "$(go env GOROOT)/lib/wasm/wasm_exec.js" web/
+python3 -m http.server --directory web
+```
 
 ## What is missing
 

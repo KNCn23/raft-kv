@@ -169,6 +169,10 @@ func (n *Node) Commit() uint64 { return n.commit }
 // Leader returns the leader of the current term, or 0 if it is not known.
 func (n *Node) Leader() uint64 { return n.leader }
 
+// Timer returns for how many ticks the node has heard from no leader, and at
+// how many it starts an election. It means nothing for a leader.
+func (n *Node) Timer() (elapsed, timeout int) { return n.elapsed, n.timeout }
+
 // Log returns the entries from index 1 on. The caller must not change them.
 func (n *Node) Log() []Entry { return n.log[1:] }
 

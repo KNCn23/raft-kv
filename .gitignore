@@ -2,3 +2,5 @@
 /raftsim
 *.exe
 /data/
+/web/raft.wasm
+/web/wasm_exec.js
