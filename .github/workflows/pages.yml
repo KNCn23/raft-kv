@@ -1,0 +1,36 @@
+name: demo
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false # no dependencies
+      - run: GOOS=js GOARCH=wasm go vet ./cmd/web
+      - run: GOOS=js GOARCH=wasm go build -trimpath -ldflags "-s -w" -o web/raft.wasm ./cmd/web
+      - run: cp "$(go env GOROOT)/lib/wasm/wasm_exec.js" web/
+      - run: node web/test.mjs
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: web
+  deploy:
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
